@@ -50,6 +50,14 @@ import {
   Link as LinkIcon
 } from 'lucide-react';
 import { confirmAction } from '../lib/confirmHelper';
+import {
+  uploadMediaToFirestore,
+  MAX_FIRESTORE_MEDIA_SIZE,
+  getCachedMediaUrl,
+  getMediaIdFromAttachment,
+  detectMediaCategory,
+} from '../lib/whatsappMedia';
+import { MediaAttachmentView } from '../components/MediaAttachmentView';
 
 export interface AttachmentItem {
   name: string;
@@ -57,6 +65,8 @@ export interface AttachmentItem {
   type: string;
   size?: number;
   dataUrl?: string;
+  mediaId?: string;
+  mimeType?: string;
 }
 
 interface WhatsAppMessage {
@@ -199,41 +209,67 @@ export default function WhatsAppMessages() {
     const files = Array.from(fileList);
     if (!files || files.length === 0) return;
 
-    const MAX_FILE_SIZE = 250 * 1024 * 1024; // 250MB (Ideal para vídeos de WhatsApp, câmeras e reportagem)
+    const MAX_SERVER_FILE_SIZE = 250 * 1024 * 1024; // 250MB max when Express server is available
     setTargetUploading(true);
+
+    const parseJsonSafe = async (res: Response) => {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        throw new Error('Servidor de arquivos temporário indisponível neste ambiente.');
+      }
+      return res.json();
+    };
 
     try {
       for (const file of files) {
-        if (file.size > MAX_FILE_SIZE) {
+        if (file.size === 0) {
+          toast.error(`Arquivo "${file.name}" está vazio (0 bytes).`);
+          continue;
+        }
+        if (file.size > MAX_SERVER_FILE_SIZE) {
           toast.error(`Arquivo "${file.name}" excede o limite máximo de 250MB.`);
           continue;
         }
 
-        const isVideoFile = file.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|avi|mkv|3gp|wmv|flv|ts|ogv)$/i.test(file.name);
-        const isImageFile = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|svg|bmp|heic|heif)$/i.test(file.name);
-        const isAudioFile = file.type.startsWith('audio/') || /\.(mp3|ogg|wav|m4a|aac|wma|opus)$/i.test(file.name);
-
-        const fileTypeCategory = isVideoFile 
-          ? 'video' 
-          : isImageFile 
-          ? 'image' 
-          : isAudioFile 
-          ? 'audio' 
-          : 'doc';
+        const fileTypeCategory = detectMediaCategory(file.name, file.type);
+        const isVideoFile = fileTypeCategory === 'video';
+        const isImageFile = fileTypeCategory === 'image';
 
         const fileSizeMB = (file.size / (1024 * 1024)).toFixed(1);
-        const uploadToastId = toast.loading(`Enviando ${isVideoFile ? 'vídeo' : 'arquivo'} "${file.name}" (${fileSizeMB}MB)...`);
+        const labelTipo = isVideoFile ? 'vídeo' : isImageFile ? 'foto' : 'arquivo';
+        const uploadToastId = toast.loading(`Enviando ${labelTipo} "${file.name}" (${fileSizeMB}MB)...`);
         if (setProgressState) setProgressState({ fileName: file.name, pct: 5 });
 
-        let fileUrl = '';
-        let uploadSucceeded = false;
-
+        let uploadedItem: AttachmentItem | null = null;
         let lastUploadError = '';
 
-        // 1. CHUNKED UPLOAD: Slices large files (especially videos) into 4MB pieces
-        // This avoids proxy 32MB payload limits, connection timeouts and drops
-        const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB chunks
-        if (file.size > CHUNK_SIZE || isVideoFile) {
+        // 1. PRIMARY: Direct Firestore Cloud Media Storage (Permanent, works on Vercel, Firebase, Cloud Run & AI Studio)
+        // Images are auto-compressed to crisp HD (~150-300KB) so any size photo works; videos/docs up to 50MB!
+        if (isImageFile || file.size <= MAX_FIRESTORE_MEDIA_SIZE) {
+          try {
+            const cloudResult = await uploadMediaToFirestore(file, (pct) => {
+              if (setProgressState) setProgressState({ fileName: file.name, pct });
+              toast.loading(`Enviando "${file.name}" (${pct}%)...`, { id: uploadToastId });
+            });
+
+            uploadedItem = {
+              name: cloudResult.name,
+              url: cloudResult.url,
+              mediaId: cloudResult.mediaId,
+              type: cloudResult.type,
+              mimeType: cloudResult.mimeType,
+              size: cloudResult.size,
+              ...(cloudResult.dataUrl ? { dataUrl: cloudResult.dataUrl } : {}),
+            };
+          } catch (cloudErr: any) {
+            lastUploadError = cloudErr?.message || 'Erro ao salvar na nuvem';
+            console.warn('Upload nuvem Firestore falhou, tentando servidor local:', cloudErr);
+          }
+        }
+
+        // 2. SECONDARY (For huge videos > 50MB or fallback when Express backend is running): Chunked Server Upload
+        if (!uploadedItem) {
+          const CHUNK_SIZE = 4 * 1024 * 1024;
           try {
             const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
             const uploadId = `up_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -243,11 +279,10 @@ export default function WhatsAppMessages() {
               const end = Math.min(start + CHUNK_SIZE, file.size);
               const chunkBlob = file.slice(start, end);
 
-              // Retry logic: up to 3 attempts per chunk
               let chunkUploaded = false;
               let chunkError = '';
 
-              for (let attempt = 1; attempt <= 3; attempt++) {
+              for (let attempt = 1; attempt <= 2; attempt++) {
                 try {
                   const chunkForm = new FormData();
                   chunkForm.append('chunk', chunkBlob, 'chunk.bin');
@@ -258,135 +293,75 @@ export default function WhatsAppMessages() {
                   chunkForm.append('fileType', file.type || (isVideoFile ? 'video/mp4' : 'application/octet-stream'));
 
                   const chunkUrl = `/api/upload-chunk?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${i}&totalChunks=${totalChunks}&fileName=${encodeURIComponent(file.name)}&fileType=${encodeURIComponent(file.type || (isVideoFile ? 'video/mp4' : 'application/octet-stream'))}`;
-                  
+
                   const chunkRes = await fetch(chunkUrl, {
                     method: 'POST',
                     credentials: 'include',
                     body: chunkForm,
                   });
 
+                  const chunkData = await parseJsonSafe(chunkRes);
                   if (!chunkRes.ok) {
-                    const errJson = await chunkRes.json().catch(() => ({}));
-                    throw new Error(errJson.error || `Erro HTTP ${chunkRes.status} no pedaço ${i + 1}/${totalChunks}`);
+                    throw new Error(chunkData?.error || `Erro HTTP ${chunkRes.status}`);
                   }
 
-                  const chunkData = await chunkRes.json();
                   chunkUploaded = true;
-
                   const pct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
                   if (setProgressState) setProgressState({ fileName: file.name, pct });
                   toast.loading(`Subindo "${file.name}" (${pct}%)...`, { id: uploadToastId });
 
                   if (chunkData.completed && chunkData.url) {
-                    fileUrl = chunkData.url;
-                    uploadSucceeded = true;
+                    let smallDataUrl: string | undefined;
+                    if (isImageFile && file.size <= 300 * 1024) {
+                      try {
+                        smallDataUrl = await readFileAsBase64(file);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    uploadedItem = {
+                      name: file.name,
+                      url: chunkData.url,
+                      type: fileTypeCategory,
+                      size: file.size,
+                      ...(smallDataUrl ? { dataUrl: smallDataUrl } : {}),
+                    };
                   }
-                  break; // Successful attempt, proceed to next chunk
+                  break;
                 } catch (retryErr: any) {
-                  chunkError = retryErr.message || String(retryErr);
-                  if (attempt < 3) {
-                    await new Promise(r => setTimeout(r, 600));
+                  chunkError = retryErr?.message || String(retryErr);
+                  if (attempt < 2) {
+                    await new Promise((r) => setTimeout(r, 400));
                   }
                 }
               }
 
               if (!chunkUploaded) {
-                throw new Error(chunkError || `Pedaço ${i + 1}/${totalChunks} falhou após 3 tentativas`);
+                throw new Error(chunkError || `Falha na parte ${i + 1}/${totalChunks}`);
               }
-
-              if (uploadSucceeded) {
-                break;
-              }
+              if (uploadedItem) break;
             }
-          } catch (chunkErr: any) {
-            lastUploadError = chunkErr.message || 'Erro no envio em partes';
-            console.warn('Chunked upload falhou, tentando fallback:', chunkErr);
-          }
-        }
-
-        // 2. Fallback Multipart Single-File Upload
-        if (!uploadSucceeded) {
-          try {
-            const formData = new FormData();
-            formData.append('file', file);
-
-            const res = await fetch('/api/upload-file', {
-              method: 'POST',
-              credentials: 'include',
-              body: formData,
-            });
-
-            if (!res.ok) {
-              const errRes = await res.json().catch(() => ({}));
-              throw new Error(errRes.error || `Erro HTTP ${res.status}`);
+          } catch (serverErr: any) {
+            if (!lastUploadError) {
+              lastUploadError =
+                file.size > MAX_FIRESTORE_MEDIA_SIZE
+                  ? `Vídeo muito grande (${fileSizeMB}MB). Envie vídeos de até 50MB ou use o botão "+ Adicionar Link de Vídeo (Drive / Nuvem)".`
+                  : serverErr?.message || 'Erro ao enviar arquivo.';
             }
-
-            const data = await res.json();
-            fileUrl = data.url;
-            uploadSucceeded = true;
-          } catch (multiErr: any) {
-            lastUploadError = multiErr.message || lastUploadError;
-            console.warn('Fallback multipart falhou, testando base64:', multiErr);
-          }
-        }
-
-        // 3. Fallback Base64 JSON (for files <= 25MB)
-        if (!uploadSucceeded && file.size <= 25 * 1024 * 1024) {
-          try {
-            const base64Data = await readFileAsBase64(file);
-            const res = await fetch('/api/upload', {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                name: file.name,
-                type: file.type || 'application/octet-stream',
-                data: base64Data,
-              }),
-            });
-
-            if (res.ok) {
-              const data = await res.json();
-              fileUrl = data.url;
-              uploadSucceeded = true;
-            } else {
-              const errData = await res.json().catch(() => ({}));
-              lastUploadError = errData.error || lastUploadError;
-            }
-          } catch (b64Err: any) {
-            lastUploadError = b64Err.message || lastUploadError;
-            console.warn('Fallback base64 falhou:', b64Err);
           }
         }
 
         if (uploadToastId) toast.dismiss(uploadToastId);
 
-        if (uploadSucceeded && fileUrl) {
-          let smallDataUrl: string | undefined = undefined;
-          if (isImageFile && file.size <= 400 * 1024) {
-            try {
-              smallDataUrl = await readFileAsBase64(file);
-            } catch {
-              // ignore
-            }
-          }
-
-          const newItem: AttachmentItem = {
-            name: file.name,
-            url: fileUrl,
-            type: fileTypeCategory,
-            size: file.size,
-            ...(smallDataUrl ? { dataUrl: smallDataUrl } : {}),
-          };
-
-          // Immediately update state per file so user sees it right away
-          setTargetAttachments(prev => [...prev, newItem]);
+        if (uploadedItem) {
+          setTargetAttachments((prev) => [...prev, uploadedItem!]);
           toast.success(`"${file.name}" anexado com sucesso!`);
         } else {
           toast.error(
-            lastUploadError 
+            lastUploadError
               ? `Falha ao subir "${file.name}": ${lastUploadError}`
-              : `Falha ao subir "${file.name}". Verifique o formato ou tente novamente.`
+              : `Falha ao subir "${file.name}". Verifique o arquivo ou tente novamente.`,
+            { duration: 6000 }
           );
         }
       }
@@ -611,7 +586,15 @@ export default function WhatsAppMessages() {
 
     let docsUrlText = '';
     if (m.attachments && m.attachments.length > 0) {
-      docsUrlText = '\n\n📎 Anexos enviados:\n' + m.attachments.map(a => `- ${a.name}: ${a.url}`).join('\n');
+      docsUrlText =
+        '\n\n📎 Anexos enviados:\n' +
+        m.attachments
+          .map((a) =>
+            a.url?.startsWith('media://')
+              ? `- ${a.name} (mídia disponível na aba WhatsApp)`
+              : `- ${a.name}: ${a.url}`
+          )
+          .join('\n');
     }
 
     setPautaDescription(
@@ -1166,7 +1149,7 @@ export default function WhatsAppMessages() {
                     <div className="flex items-center justify-between text-xs font-bold text-emerald-900 mb-1.5">
                       <span className="flex items-center gap-1.5 truncate">
                         <Video size={14} className="text-emerald-600 animate-bounce shrink-0" />
-                        <span className="truncate">Subindo vídeo: <strong>{uploadProgress.fileName}</strong></span>
+                        <span className="truncate">Enviando: <strong>{uploadProgress.fileName}</strong></span>
                       </span>
                       <span className="tabular-nums font-mono text-[11px] bg-emerald-200/80 px-2 py-0.5 rounded text-emerald-800 shrink-0">
                         {uploadProgress.pct}%
@@ -1179,7 +1162,7 @@ export default function WhatsAppMessages() {
                       />
                     </div>
                     <span className="text-[10px] text-emerald-700 mt-1 block">
-                      Transferência em streaming sem travar o navegador. Aguarde...
+                      Salvando mídia na nuvem. Aguarde...
                     </span>
                   </div>
                 )}
@@ -1207,16 +1190,21 @@ export default function WhatsAppMessages() {
                   {/* File previews */}
                   {attachments.length > 0 && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
-                      {attachments.map((att, idx) => (
+                      {attachments.map((att, idx) => {
+                        const previewSrc =
+                          att.dataUrl ||
+                          getCachedMediaUrl(getMediaIdFromAttachment(att)) ||
+                          (!att.url?.startsWith('media://') ? att.url : '');
+                        return (
                         <div
                           key={idx}
                           className="bg-white border border-slate-200 rounded-lg p-2 flex items-center justify-between gap-2 text-xs shadow-2xs"
                         >
                           <div className="flex items-center gap-2 min-w-0">
-                            {att.type === 'image' ? (
+                            {att.type === 'image' && previewSrc ? (
                               <div className="w-8 h-8 rounded bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
                                 <img
-                                  src={att.dataUrl || att.url}
+                                  src={previewSrc}
                                   alt={att.name}
                                   className="w-full h-full object-cover"
                                 />
@@ -1252,7 +1240,8 @@ export default function WhatsAppMessages() {
                             <X size={14} />
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1484,7 +1473,7 @@ export default function WhatsAppMessages() {
                     <div className="flex items-center justify-between text-xs font-bold text-amber-900 mb-1.5">
                       <span className="flex items-center gap-1.5 truncate">
                         <Video size={14} className="text-amber-600 animate-bounce shrink-0" />
-                        <span className="truncate">Subindo vídeo: <strong>{editUploadProgress.fileName}</strong></span>
+                        <span className="truncate">Enviando: <strong>{editUploadProgress.fileName}</strong></span>
                       </span>
                       <span className="tabular-nums font-mono text-[11px] bg-amber-200/80 px-2 py-0.5 rounded text-amber-800 shrink-0">
                         {editUploadProgress.pct}%
@@ -1520,16 +1509,21 @@ export default function WhatsAppMessages() {
                 >
                   {editAttachments.length > 0 && (
                     <div className="space-y-1.5 mb-2.5 max-h-36 overflow-y-auto">
-                      {editAttachments.map((att, idx) => (
+                      {editAttachments.map((att, idx) => {
+                        const previewSrc =
+                          att.dataUrl ||
+                          getCachedMediaUrl(getMediaIdFromAttachment(att)) ||
+                          (!att.url?.startsWith('media://') ? att.url : '');
+                        return (
                         <div
                           key={idx}
                           className="bg-white border border-slate-200 rounded-lg p-2 flex items-center justify-between gap-2 text-xs shadow-2xs"
                         >
                           <div className="flex items-center gap-2 min-w-0">
-                            {att.type === 'image' ? (
+                            {att.type === 'image' && previewSrc ? (
                               <div className="w-8 h-8 rounded bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
                                 <img
-                                  src={att.dataUrl || att.url}
+                                  src={previewSrc}
                                   alt={att.name}
                                   className="w-full h-full object-cover"
                                 />
@@ -1565,7 +1559,8 @@ export default function WhatsAppMessages() {
                             <X size={14} />
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1941,99 +1936,9 @@ export default function WhatsAppMessages() {
                     Anexos e Mídias ({selectedMessage.attachments.length})
                   </span>
                   <div className="space-y-2">
-                    {selectedMessage.attachments.map((att, idx) => {
-                      const isImage = att.type === 'image' || (att.name && /\.(jpg|jpeg|png|webp|gif|svg|bmp|heic|heif)$/i.test(att.name));
-                      const isVideo = att.type === 'video' || (att.name && /\.(mp4|webm|mov|m4v|avi|mkv|3gp|wmv|flv|ts|ogv)$/i.test(att.name));
-                      const isAudio = att.type === 'audio' || (att.name && /\.(mp3|ogg|wav|m4a|aac|wma|opus)$/i.test(att.name));
-                      const previewUrl = att.dataUrl || att.url;
-
-                      return (
-                        <div
-                          key={idx}
-                          className="p-3 bg-slate-50 hover:bg-slate-100/90 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 transition-all flex flex-col gap-2"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="flex items-center gap-2 truncate">
-                              {isVideo ? (
-                                <Video size={14} className="text-purple-600 shrink-0" />
-                              ) : isImage ? (
-                                <Paperclip size={13} className="text-emerald-600 shrink-0" />
-                              ) : (
-                                <Paperclip size={13} className="text-slate-500 shrink-0" />
-                              )}
-                              <span className="truncate">{att.name}</span>
-                              {att.size && (
-                                <span className="text-[10px] text-slate-400 font-normal">
-                                  ({(att.size / 1024 / 1024).toFixed(2)} MB)
-                                </span>
-                              )}
-                            </span>
-                            <a
-                              href={att.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              download={att.name}
-                              className="flex items-center gap-1 text-[11px] text-emerald-700 hover:text-emerald-800 font-bold hover:underline shrink-0 ml-2"
-                            >
-                              <span>Abrir / Baixar</span>
-                              <ExternalLink size={12} />
-                            </a>
-                          </div>
-
-                          {isImage && previewUrl && (
-                            <div className="mt-1 rounded-lg overflow-hidden border border-slate-200 max-h-56 bg-slate-900/5 flex items-center justify-center">
-                              <img
-                                src={previewUrl}
-                                alt={att.name}
-                                className="max-h-56 w-auto object-contain rounded"
-                                loading="lazy"
-                              />
-                            </div>
-                          )}
-
-                          {isVideo && att.url && (
-                            /drive\.google\.com|youtube\.com|youtu\.be|wetransfer\.com|dropbox\.com/i.test(att.url) ? (
-                              <div className="mt-1 p-3 bg-purple-50 border border-purple-200 rounded-xl flex items-center justify-between">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <Video size={18} className="text-purple-600 shrink-0" />
-                                  <div className="min-w-0">
-                                    <span className="block font-bold text-xs text-purple-950">Vídeo em Nuvem Externa</span>
-                                    <span className="text-[10px] text-purple-700 truncate max-w-xs block">{att.url}</span>
-                                  </div>
-                                </div>
-                                <a
-                                  href={att.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-xs shrink-0"
-                                >
-                                  <span>Abrir Link</span>
-                                  <ExternalLink size={12} />
-                                </a>
-                              </div>
-                            ) : (
-                              <div className="mt-1 rounded-xl overflow-hidden border border-slate-300 bg-black shadow-xs">
-                                <video
-                                  src={att.url}
-                                  controls
-                                  playsInline
-                                  preload="metadata"
-                                  className="max-h-60 w-full rounded-xl bg-black"
-                                />
-                              </div>
-                            )
-                          )}
-
-                          {isAudio && previewUrl && (
-                            <audio
-                              src={previewUrl}
-                              controls
-                              className="w-full mt-1"
-                            />
-                          )}
-                        </div>
-                      );
-                    })}
+                    {selectedMessage.attachments.map((att, idx) => (
+                      <MediaAttachmentView key={`${att.mediaId || att.url || att.name}_${idx}`} att={att} />
+                    ))}
                   </div>
                 </div>
               )}

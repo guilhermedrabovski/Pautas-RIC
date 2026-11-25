@@ -86,13 +86,19 @@ async function startServer() {
     const origin = req.headers.origin;
     if (origin) {
       res.header("Access-Control-Allow-Origin", origin);
+      res.header("Access-Control-Allow-Credentials", "true");
     } else {
       res.header("Access-Control-Allow-Origin", "*");
     }
-    res.header("Access-Control-Allow-Credentials", "true");
+    const reqHeaders = req.headers["access-control-request-headers"];
     res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH");
-    res.header("Access-Control-Allow-Headers", "*");
-    res.header("Access-Control-Expose-Headers", "*");
+    res.header(
+      "Access-Control-Allow-Headers",
+      typeof reqHeaders === "string" && reqHeaders.length > 0
+        ? reqHeaders
+        : "Origin, X-Requested-With, Content-Type, Accept, Authorization, Range, X-Upload-Id, X-Chunk-Index, X-Total-Chunks, X-File-Name, X-File-Type"
+    );
+    res.header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, Content-Disposition");
     if (req.method === "OPTIONS") {
       return res.status(200).end();
     }
@@ -161,6 +167,10 @@ async function startServer() {
       res.setHeader('Accept-Ranges', 'bytes');
     }
   }));
+  // Never serve index.html for missing upload files
+  app.use('/uploads', (_req, res) => {
+    res.status(404).json({ error: 'Arquivo não encontrado no servidor.' });
+  });
 
   // Health check
   app.get("/api/health", (req, res) => {

@@ -137,6 +137,32 @@
         "createdBy": { "type": "string" }
       },
       "required": ["subject", "pauteiraId", "journal", "status", "createdAt"]
+    },
+    "WhatsAppMedia": {
+      "title": "WhatsAppMedia",
+      "description": "Metadata for uploaded WhatsApp media files.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 300 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["image", "video", "audio", "doc"] },
+        "size": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["name", "mimeType", "category", "size", "totalChunks", "createdBy", "createdAt"]
+    },
+    "WhatsAppMediaChunk": {
+      "title": "WhatsAppMediaChunk",
+      "description": "Base64-encoded binary slice of an uploaded WhatsApp media file.",
+      "type": "object",
+      "properties": {
+        "index": { "type": "number" },
+        "data": { "type": "string", "maxLength": 900000 },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["index", "data", "createdBy"]
     }
   },
   "firestore": {
@@ -171,6 +197,14 @@
     "whatsapp_messages/{messageId}": {
       "schema": "WhatsAppMessage",
       "description": "Filtered WhatsApp messages."
+    },
+    "whatsapp_media/{mediaId}": {
+      "schema": "WhatsAppMedia",
+      "description": "Uploaded WhatsApp media file metadata."
+    },
+    "whatsapp_media/{mediaId}/chunks/{chunkId}": {
+      "schema": "WhatsAppMediaChunk",
+      "description": "Uploaded WhatsApp media binary chunks."
     }
   }
 }

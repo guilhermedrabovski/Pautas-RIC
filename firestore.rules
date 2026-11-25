@@ -143,6 +143,46 @@ service cloud.firestore {
       allow delete: if isEditorOrAdmin();
     }
 
+    function isValidWhatsAppMedia(data) {
+      return data.keys().hasAll(['name', 'mimeType', 'category', 'size', 'totalChunks', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['name', 'mimeType', 'category', 'size', 'totalChunks', 'createdBy', 'createdAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 300
+        && data.mimeType is string && data.mimeType.size() > 0 && data.mimeType.size() <= 120
+        && data.category in ['image', 'video', 'audio', 'doc']
+        && data.size is number && data.size >= 0 && data.size <= 104857600
+        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 250
+        && data.createdBy is string && data.createdBy == request.auth.uid
+        && data.createdAt is number;
+    }
+
+    function isValidWhatsAppMediaChunk(data) {
+      return data.keys().hasAll(['index', 'data', 'createdBy'])
+        && data.keys().hasOnly(['index', 'data', 'createdBy'])
+        && data.index is number && data.index >= 0 && data.index < 250
+        && data.data is string && data.data.size() > 0 && data.data.size() <= 900000
+        && data.createdBy is string && data.createdBy == request.auth.uid;
+    }
+
+    match /whatsapp_media/{mediaId} {
+      allow get: if isSignedIn() && isValidId(mediaId);
+      allow list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(mediaId) && isValidWhatsAppMedia(incoming());
+      allow update: if isSignedIn() && isValidId(mediaId) && (existing().createdBy == request.auth.uid || isEditorOrAdmin()) && isValidWhatsAppMedia(incoming());
+      allow delete: if isSignedIn() && isValidId(mediaId) && (existing().createdBy == request.auth.uid || isEditorOrAdmin());
+
+      match /chunks/{chunkId} {
+        allow get, list: if isSignedIn() && isValidId(mediaId) && exists(/databases/$(database)/documents/whatsapp_media/$(mediaId));
+        allow create: if isSignedIn() && isValidId(mediaId) && isValidId(chunkId)
+                      && isValidWhatsAppMediaChunk(incoming())
+                      && get(/databases/$(database)/documents/whatsapp_media/$(mediaId)).data.createdBy == request.auth.uid;
+        allow update: if isSignedIn() && isValidId(mediaId) && isValidId(chunkId)
+                      && isValidWhatsAppMediaChunk(incoming())
+                      && (get(/databases/$(database)/documents/whatsapp_media/$(mediaId)).data.createdBy == request.auth.uid || isEditorOrAdmin());
+        allow delete: if isSignedIn() && isValidId(mediaId) && isValidId(chunkId)
+                      && (get(/databases/$(database)/documents/whatsapp_media/$(mediaId)).data.createdBy == request.auth.uid || isEditorOrAdmin());
+      }
+    }
+
     match /quickReminders/{reminderId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn();
