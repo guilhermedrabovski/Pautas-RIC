@@ -75,7 +75,7 @@ export default function Layout() {
         { name: 'WhatsApp Sugestões', icon: MessageSquare, path: '/whatsapp' },
         { name: 'Meu Painel', icon: ClipboardList, path: '/my-dashboard', hide: !isReporter },
         { name: 'Lembretes', icon: Bell, path: '/reminders', badge: unreadRemindersCount },
-        { name: 'Histórias (Repercussão)', icon: BookOpen, path: '/stories' },
+        { name: 'Radar de Assuntos', icon: BookOpen, path: '/stories' },
         { name: 'Processos dos Casos', icon: Scale, path: '/processos' },
         { name: 'Checklist', icon: CheckSquare, path: '/checklist' },
         { name: 'Configurações', icon: SettingsIcon, path: '/settings' }
